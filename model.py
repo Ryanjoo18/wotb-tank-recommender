@@ -5,6 +5,9 @@ import requests
 import streamlit as st
 from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import KMeans
+from sklearn.metrics import silhouette_score
+from sklearn.decomposition import PCA
 
 APPLICATION_ID = st.secrets["APPLICATION_ID"]
 
@@ -134,18 +137,9 @@ def load_tank_data():
 
     return tank_df
 
-# standardise numerical features, 
-# calculate cosine similarity between tanks
-def build_similarity_matrix(tank_df):
-    scaler = StandardScaler()
-    feature_matrix = scaler.fit_transform(tank_df[features])
-    similarity_matrix = cosine_similarity(feature_matrix)
-    return similarity_matrix
-
 # find tanks that are most similar to the selected tank
 def recommend_tanks(tank_name,
                     tank_df,
-                    similarity_matrix,
                     number_of_recommendations=10,
                     exclude_premium=False
                     ):
@@ -164,6 +158,42 @@ def recommend_tanks(tank_name,
     selected_index = matches.index[0]
     matched_name = tank_df.loc[selected_index, "name"]
 
+    # standardise numerical features
+    scaler = StandardScaler()
+    feature_matrix = scaler.fit_transform(tank_df[features])
+
+    # calculate cosine similarity between tanks
+    similarity_matrix = cosine_similarity(feature_matrix)
+
+    # cluster tanks based on their characteristics
+    best_number_of_clusters = None
+    best_silhouette = -1
+
+    for number_of_clusters in range(4, 11):
+
+        clustering_model = KMeans(n_clusters=number_of_clusters,
+                                  random_state=42,
+                                  n_init=20
+                                  )
+
+        cluster_labels = clustering_model.fit_predict(feature_matrix)
+        silhouette = silhouette_score(feature_matrix, cluster_labels)
+        if silhouette > best_silhouette:
+            best_silhouette = silhouette
+            best_number_of_clusters = number_of_clusters
+
+    # fit the final model using best number of clusters
+    clustering_model = KMeans(
+        n_clusters=best_number_of_clusters,
+        random_state=42,
+        n_init=20
+    )
+
+    cluster_labels = clustering_model.fit_predict(feature_matrix)
+
+    tank_df = tank_df.copy()
+    tank_df["cluster"] = cluster_labels
+
     # retrieve similarity scores for the selected tank
     similarities = similarity_matrix[selected_index]
 
@@ -176,6 +206,17 @@ def recommend_tanks(tank_name,
     # optionally remove premium tanks from the recommendations
     if exclude_premium:
         ranked_indices = [index for index in ranked_indices if tank_df.iloc[index]["is_premium"] == 0]
+
+    # rank tanks in the same cluster first
+    selected_cluster = tank_df.loc[selected_index, "cluster"]
+
+    ranked_indices = sorted(
+        ranked_indices,
+        key=lambda index: (
+            tank_df.iloc[index]["cluster"] != selected_cluster,
+            -similarities[index]
+        )
+    )
 
     # keep only the requested number of recommendations
     ranked_indices = ranked_indices[:number_of_recommendations]
