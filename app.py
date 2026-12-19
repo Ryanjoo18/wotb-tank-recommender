@@ -14,66 +14,67 @@ st.set_page_config(
 def get_tank_data():
     return load_tank_data()
 
+def format_stat(value, decimals=0, suffix=""):
+    if pd.isna(value):
+        return "—"
+    return f"{value:,.{decimals}f}{suffix}"
+
+def tank_details(tank):
+    return {"Tier": format_stat(tank["tier"]), "Type": tank["type"], "Nation": tank["nation"].title(), "Premium": "Yes" if tank["is_premium"] else "No"}
+
+def tank_stats(tank):
+    return {"HP": format_stat(tank["hp"]), "Damage": format_stat(tank["avg_damage"]), "Penetration": format_stat(tank["avg_penetration"]), "Top speed": format_stat(tank["speed_forward"], 1, " km/h")}
+
 def display_selected_tank(tank):
-    """Displays the selected tank"""
-    st.subheader(tank['name'])
+    st.subheader("Selected tank")
 
-    # create containers laid out as side-by-side columns
-    left, right = st.columns([1, 1])
+    with st.container(border=True):
+        left, right = st.columns([1, 2], gap="large", vertical_alignment="center")
 
-    with left:
-        st.image(tank["image_preview"])
-            
-    with right:
-        col1, col2 = st.columns([1,2])
-
-        with col1:
-            st.write(f"**Tier**: {int(tank['tier'])}")
-            st.write(f"**Type**: {tank['type']}")
-            st.write(f"**Nation**: {tank['nation']}")
-            premium = ("Yes" if tank["is_premium"] else "No")
-            st.write(f"**Premium**: {premium}")
-
-        with col2:
-            st.write(f"**HP**: {tank['hp']:.0f}")
-            st.write(f"**Average damage**: {tank['avg_damage']:.0f}")
-            st.write(f"**Average penetration**: {tank['avg_penetration']:.0f}")
-            st.write(f"**DPM**: {tank['dpm']:.0f}")
-            st.write(f"**Top speed**: {tank['speed_forward']:.1f} km/h")
-
-def display_recommendations(recommendations):
-    """Displays recommendations of tanks similar to the selected tank"""
-    for rank, (_, tank) in enumerate(recommendations.iterrows(), start=1):
-        st.markdown(f"### {rank}. {tank['name']}")
-
-        left, right = st.columns(2)
         with left:
-            st.image(tank["image_preview"])
+            if pd.notna(tank["image_normal"]):
+                st.image(tank["image_normal"], width="stretch")
 
         with right:
-            st.markdown(f"#### Similarity: {tank['similarity']:.3f}")
-            col1, col2 = st.columns([1,2])
+            st.markdown(f"### {tank['name']}")
+            st.dataframe(pd.DataFrame([tank_details(tank)]), hide_index=True, width="stretch")
+            st.dataframe(pd.DataFrame([tank_stats(tank)]), hide_index=True, width="stretch")
 
-            with col1:
-                st.write(f"**Tier**: {int(tank['tier'])}")
-                st.write(f"**Type**: {tank['type']}")
-                st.write(f"**Nation**: {tank['nation']}")
-                premium = ("Yes" if tank["is_premium"] else "No")
-                st.write(f"**Premium**: {premium}")
+def display_recommendations(recommendations, selected_tank):
+    # display recommendation cards
+    for start in range(0, len(recommendations), 2):
+        columns = st.columns(2, gap="medium")
 
-            with col2:
-                st.write(f"**HP**: {tank['hp']:.0f}")
-                st.write(f"**Average damage**: {tank['avg_damage']:.0f}")
-                st.write(f"**Average penetration**: {tank['avg_penetration']:.0f}")
-                st.write(f"**DPM**: {tank['dpm']:.0f}")
-                st.write(f"**Top speed**: {tank['speed_forward']:.1f} km/h")
+        for column, offset in zip(columns, range(2)):
+            index = start + offset
+            if index >= len(recommendations):
+                continue
 
-        st.divider()
+            tank = recommendations.iloc[index]
+            with column:
+                with st.container(border=True):
+                    st.markdown(f"**{index + 1}. {tank['name']}**")
+                    image_col, info_col = st.columns([1, 2], gap="medium", vertical_alignment="center")
+                    with image_col:
+                        if pd.notna(tank["image_normal"]):
+                            st.image(tank["image_normal"], width="stretch")
+                    with info_col:
+                        st.write(f"Tier: {format_stat(tank['tier'])}")
+                        st.write(f"Type: {tank['type']}")
+                        st.write(f"Nation: {tank['nation'].title()}")
+                        hp_col, damage_col = st.columns(2)
+                        with hp_col:
+                            st.write(f"HP: {format_stat(tank['hp'])}")
+                        with damage_col:
+                            st.write(f"Damage: {format_stat(tank['avg_damage'])}")
+                        penetration_col, speed_col = st.columns(2)
+                        with penetration_col:
+                            st.write(f"Penetration: {format_stat(tank['avg_penetration'])}")
+                        with speed_col:
+                            st.write(f"Speed: {format_stat(tank['speed_forward'], 1, ' km/h')}")
 
 def main():
     st.title("WOTB Tank Recommendation System")
-
-    st.write("Select a tank to find other tanks with similar characteristics.")
 
     try:
         with st.spinner("Loading tank data..."):
@@ -85,25 +86,15 @@ def main():
         st.stop()
 
     # sidebar
-    st.sidebar.header("Recommendation settings")
+    st.sidebar.header("Search settings")
     tank_names = sorted(tank_df["name"].dropna().unique())
-    selected_tank = st.sidebar.selectbox(label="Tank",
-                                         options=tank_names)
-    number_of_recommendations = st.sidebar.slider(
-        label="Number of recommendations",
-        min_value=1,
-        max_value=20,
-        value=10,
-    )
-    
+    selected_tank = st.sidebar.selectbox("Tank", options=tank_names)
+    number_of_recommendations = st.sidebar.slider("Number of recommendations", min_value=1, max_value=20, value=10)
     exclude_premium = st.sidebar.checkbox("Exclude premium tanks", value=False)
 
     # selected tank
     selected_tank_data = tank_df[tank_df["name"] == selected_tank].iloc[0]
-
     display_selected_tank(selected_tank_data)
-
-    st.divider()
 
     # recommendations
     matched_name, recommendations = recommend_tanks(tank_name=selected_tank,
@@ -116,9 +107,8 @@ def main():
         st.warning("No recommendations were found.")
         return
 
-    st.subheader(f"Recommendations for {matched_name}")
-
-    display_recommendations(recommendations)
+    st.subheader("Similar tanks")
+    display_recommendations(recommendations, selected_tank_data)
 
 if __name__ == "__main__":
     main()

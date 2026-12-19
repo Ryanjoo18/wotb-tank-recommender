@@ -1,12 +1,8 @@
-import os
 import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
-from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.preprocessing import StandardScaler
-from sklearn.cluster import KMeans
-from sklearn.metrics import silhouette_score
 from sklearn.decomposition import PCA
 
 APPLICATION_ID = st.secrets["APPLICATION_ID"]
@@ -18,17 +14,17 @@ features = [
     "hp",
     "avg_damage",
     "avg_penetration",
-    "caliber",
-    "dpm",
-    "reload_time",
+    "aim_time",
+    "dispersion",
     "gun_elevation",
     "gun_depression",
-    "gun_handling",
+    "is_autoloader",
     "clip_capacity",
     "clip_reload_time",
-    "burst_damage",
-    "hull_armor_avg",
-    "turret_armor_avg",
+    "hull_armor_front",
+    "hull_armor_side",
+    "turret_armor_front",
+    "turret_armor_side",
     "speed_forward",
     "speed_backward",
     "power_to_weight",
@@ -42,22 +38,21 @@ def extract_tank_features(tanks):
     rows = []
 
     for tank_id, tank in tanks.items():
-        profile = tank.get("default_profile", {})
-        gun = profile.get("gun", {})
-        turret = profile.get("turret", {})
-        engine = profile.get("engine", {})
-        suspension = profile.get("suspension", {})
-        armor = profile.get("armor", {})
-        hull_armor = armor.get("hull", {})
-        turret_armor = armor.get("turret", {})
-        shells = profile.get("shells", [])
+        profile = tank.get("default_profile") or {}
+        gun = profile.get("gun") or {}
+        turret = profile.get("turret") or {}
+        engine = profile.get("engine") or {}
+        suspension = profile.get("suspension") or {}
+        armor = profile.get("armor") or {}
+        hull_armor = armor.get("hull") or {}
+        turret_armor = armor.get("turret") or {}
+        shells = profile.get("shells") or []
         weight = profile.get("weight")
         engine_power = engine.get("power")
         power_to_weight = engine_power / weight if weight and engine_power is not None else np.nan
-        damages = [shell.get("damage") for shell in shells]
-        penetrations = [shell.get("penetration") for shell in shells]
-        avg_damage = np.mean(damages) if damages and all(value is not None for value in damages) else np.nan
-        avg_penetration = np.mean(penetrations) if penetrations and all(value is not None for value in penetrations) else np.nan
+        standard_shell = next((shell for shell in shells if shell and shell.get("damage") is not None and shell.get("penetration") is not None), {}) # use the first listed ammunition type as the representative shell
+        avg_damage = standard_shell.get("damage", np.nan)
+        avg_penetration = standard_shell.get("penetration", np.nan)
 
         rows.append(
             {
@@ -66,8 +61,8 @@ def extract_tank_features(tanks):
                 "type": tank.get("type"),
                 "tier": tank.get("tier"),
                 "is_premium": tank.get("is_premium"),
-                "image_preview": tank.get("images", {}).get("preview"),
-                "image_normal": tank.get("images", {}).get("normal"),
+                "image_preview": (tank.get("images") or {}).get("preview"),
+                "image_normal": (tank.get("images") or {}).get("normal"),
                 "hp": profile.get("hp"),
                 "speed_forward": profile.get("speed_forward"),
                 "speed_backward": profile.get("speed_backward"),
@@ -103,18 +98,23 @@ def extract_tank_features(tanks):
 def add_features(df):
     df = df.copy()
 
-    df["dpm"] = df["avg_damage"] * df["fire_rate"]
-    df["hull_armor_avg"] = (df["hull_armor_front"] + df["hull_armor_side"] + df["hull_armor_rear"]) / 3
-    df["turret_armor_avg"] = (df["turret_armor_front"] + df["turret_armor_side"] + df["turret_armor_rear"]) / 3
+    numerical_columns = [column for column in features + ["fire_rate", "reload_time"] if column in df.columns and column != "is_autoloader"]
+    df[numerical_columns] = df[numerical_columns].apply(pd.to_numeric, errors="coerce")
+    df[numerical_columns] = df[numerical_columns].replace([np.inf, -np.inf], np.nan)
+    df["is_autoloader"] = (df["clip_capacity"] > 1).astype(int)
+    df["clip_capacity"] = df["clip_capacity"].fillna(1).clip(lower=1)
+    df.loc[df["is_autoloader"] == 0, "clip_reload_time"] = 0
+    df["hull_armor_avg"] = df[["hull_armor_front", "hull_armor_side", "hull_armor_rear"]].mean(axis=1)
+    df["turret_armor_avg"] = df[["turret_armor_front", "turret_armor_side", "turret_armor_rear"]].mean(axis=1)
     df["burst_damage"] = df["avg_damage"] * df["clip_capacity"]
-    df["gun_handling"] = (1 / df["aim_time"] * df["dispersion"]).replace([np.inf, -np.inf], np.nan)
+    df["gun_handling"] = (1 / (df["aim_time"] * df["dispersion"])).replace([np.inf, -np.inf], np.nan)
 
     return df
 
 # retrieve tank data from API
 def load_tank_data():
     if not APPLICATION_ID:
-        raise ValueError("API key is not configured. Add API key to the .env file.")
+        raise ValueError("API key is not configured. Add API key to Streamlit secrets.")
 
     params = {
         "application_id": APPLICATION_ID,
@@ -132,73 +132,48 @@ def load_tank_data():
 
     tank_df = extract_tank_features(tanks)
     tank_df = add_features(tank_df)
-    # remove tanks with missing values in any feature
-    tank_df = tank_df.dropna(subset=features).reset_index(drop=True)
+    tank_df = tank_df.dropna(subset=["name"]).reset_index(drop=True)
 
     return tank_df
+
+# standardise tank features, retain principal components
+@st.cache_data(show_spinner=False)
+def prepare_feature_matrix(tank_df):
+    feature_data = tank_df[features].copy().replace([np.inf, -np.inf], np.nan)
+    feature_data = feature_data.fillna(feature_data.median()).fillna(0)
+    scaler = StandardScaler()
+    feature_matrix = scaler.fit_transform(feature_data)
+    if len(feature_matrix) < 2 or not np.any(np.var(feature_matrix, axis=0) > 0):
+        return feature_matrix
+    pca = PCA(n_components=0.95, svd_solver="full")
+    return pca.fit_transform(feature_matrix)
 
 # find tanks that are most similar to the selected tank
 def recommend_tanks(tank_name,
                     tank_df,
                     number_of_recommendations=10,
-                    exclude_premium=False
-                    ):
+                    exclude_premium=False):
 
     # try to match tank name exactly; if fails, do partial matching
     exact_matches = tank_df[tank_df["name"].str.lower() == tank_name.lower()]
 
     if exact_matches.empty:
-        matches = tank_df[tank_df["name"].str.contains(tank_name, case=False, na=False)]
+        matches = tank_df[tank_df["name"].str.contains(tank_name, case=False, na=False, regex=False)]
     else:
         matches = exact_matches
 
     if matches.empty:
         return None, pd.DataFrame()
 
-    selected_index = matches.index[0]
-    matched_name = tank_df.loc[selected_index, "name"]
+    selected_index = tank_df.index.get_loc(matches.index[0])
+    matched_name = tank_df.iloc[selected_index]["name"]
 
-    # standardise numerical features
-    scaler = StandardScaler()
-    feature_matrix = scaler.fit_transform(tank_df[features])
+    # compute Euclidean distances in the PCA-transformed feature space
+    feature_matrix = prepare_feature_matrix(tank_df)
+    distances = np.linalg.norm(feature_matrix - feature_matrix[selected_index], axis=1)
 
-    # calculate cosine similarity between tanks
-    similarity_matrix = cosine_similarity(feature_matrix)
-
-    # cluster tanks based on their characteristics
-    best_number_of_clusters = None
-    best_silhouette = -1
-
-    for number_of_clusters in range(4, 11):
-
-        clustering_model = KMeans(n_clusters=number_of_clusters,
-                                  random_state=42,
-                                  n_init=20
-                                  )
-
-        cluster_labels = clustering_model.fit_predict(feature_matrix)
-        silhouette = silhouette_score(feature_matrix, cluster_labels)
-        if silhouette > best_silhouette:
-            best_silhouette = silhouette
-            best_number_of_clusters = number_of_clusters
-
-    # fit the final model using best number of clusters
-    clustering_model = KMeans(
-        n_clusters=best_number_of_clusters,
-        random_state=42,
-        n_init=20
-    )
-
-    cluster_labels = clustering_model.fit_predict(feature_matrix)
-
-    tank_df = tank_df.copy()
-    tank_df["cluster"] = cluster_labels
-
-    # retrieve similarity scores for the selected tank
-    similarities = similarity_matrix[selected_index]
-
-    # sort tanks by similarity in descending order
-    ranked_indices = np.argsort(similarities)[::-1]
+    # sort tanks by distance in ascending order
+    ranked_indices = np.argsort(distances, kind="stable")
 
     # remove the selected tank from the recommendations
     ranked_indices = [index for index in ranked_indices if index != selected_index]
@@ -207,23 +182,9 @@ def recommend_tanks(tank_name,
     if exclude_premium:
         ranked_indices = [index for index in ranked_indices if tank_df.iloc[index]["is_premium"] == 0]
 
-    # rank tanks in the same cluster first
-    selected_cluster = tank_df.loc[selected_index, "cluster"]
-
-    ranked_indices = sorted(
-        ranked_indices,
-        key=lambda index: (
-            tank_df.iloc[index]["cluster"] != selected_cluster,
-            -similarities[index]
-        )
-    )
-
     # keep only the requested number of recommendations
     ranked_indices = ranked_indices[:number_of_recommendations]
 
     recommendations = tank_df.iloc[ranked_indices].copy()
-
-    # add the cosine similarity score to the recommendation dataframe
-    recommendations["similarity"] = [similarities[index] for index in ranked_indices]
 
     return matched_name, recommendations
