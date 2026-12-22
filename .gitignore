@@ -16,3 +16,6 @@ env/
 
 # Streamlit secrets
 .streamlit/secrets.toml
+
+# generated training data
+player_tank_history.csv
